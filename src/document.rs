@@ -257,14 +257,24 @@ enum Step {
     Region { state: u64, layer: usize, rect: IRect, pix: Pixmap },
     /// Layer visibility and the Background tile, without pixels.
     Props { state: u64, visible: Vec<bool>, background: Color32, background_visible: bool },
+    /// A committed floating selection; undoing lifts it back into Overlay::Float with its history.
+    FloatCommit { state: u64, layer: usize, rect: IRect, pix: Pixmap, float: Box<Floating> },
+    /// Inverse of FloatCommit on the redo stack: re-stamps the floating selection onto the canvas.
+    FloatRecommit { state: u64, layer: usize, rect: IRect, pix: Pixmap },
 }
 
 impl Step {
     fn bytes(&self) -> usize {
         match self {
             Step::Full(s) => s.bytes(),
-            Step::Region { pix, .. } => pix.data().len(),
+            Step::Region { pix, .. } | Step::FloatRecommit { pix, .. } => pix.data().len(),
             Step::Props { visible, .. } => 64 + visible.len(),
+            Step::FloatCommit { pix, float, .. } => {
+                pix.data().len()
+                    + float.pix.data().len()
+                    + float.undo.iter().map(|s| s.pix.data().len()).sum::<usize>()
+                    + float.redo.iter().map(|s| s.pix.data().len()).sum::<usize>()
+            }
         }
     }
 }
@@ -529,6 +539,36 @@ impl Document {
                 self.rebuild();
                 back
             }
+            Step::FloatCommit { state, layer, rect, pix, mut float } => {
+                self.activate(layer);
+                let current = pixels::copy_rect(&self.image, rect);
+                pixels::draw_exact(&mut self.image, &pix, rect.x0, rect.y0);
+                self.refresh(rect);
+                self.layers_rev += 1;
+                let back = Step::FloatRecommit { state: self.state, layer, rect, pix: current };
+                self.state = state;
+                float.tex_dirty = true;
+                self.overlay = Overlay::Float(*float);
+                back
+            }
+            Step::FloatRecommit { state, layer, rect, pix } => {
+                self.activate(layer);
+                let current = pixels::copy_rect(&self.image, rect);
+                pixels::draw_exact(&mut self.image, &pix, rect.x0, rect.y0);
+                self.refresh(rect);
+                self.layers_rev += 1;
+                let back = Step::Region { state: self.state, layer, rect, pix: current };
+                self.state = state;
+                back
+            }
+        }
+    }
+
+    /// Snapshot the active floating selection for undo and clear document redo history.
+    pub fn push_float_undo(&mut self) {
+        if let Some(f) = self.floating_mut() {
+            f.push_undo();
+            self.redo.clear();
         }
     }
 
@@ -557,6 +597,24 @@ impl Document {
         if let Overlay::Float(f) = &mut self.overlay
             && f.redo()
         {
+            return;
+        }
+        if matches!(self.overlay, Overlay::Float(_))
+            && matches!(self.redo.last(), Some(Step::FloatRecommit { .. }))
+        {
+            self.clear_float_layer();
+            let Overlay::Float(mut float) = std::mem::replace(&mut self.overlay, Overlay::None) else { unreachable!() };
+            let Some(Step::FloatRecommit { state, layer, rect, pix }) = self.redo.pop() else { unreachable!() };
+            self.activate(layer);
+            let before = pixels::copy_rect(&self.image, rect);
+            pixels::draw_exact(&mut self.image, &pix, rect.x0, rect.y0);
+            self.refresh(rect);
+            self.layers_rev += 1;
+            float.tex_dirty = true;
+            let back = Step::FloatCommit { state: self.state, layer, rect, pix: before, float: Box::new(float) };
+            self.state = state;
+            self.undo.push(back);
+            self.render_key.clear();
             return;
         }
         self.commit_overlay(settings);
@@ -1192,16 +1250,31 @@ impl Document {
                     self.commit_layer();
                 }
             }
-            Overlay::Float(f) => {
+            Overlay::Float(mut f) => {
                 self.clear_float_layer();
                 if f.changed {
-                    let mut p = f.pix;
+                    let mut p = f.pix.clone();
                     if s.transparent_selection {
                         pixels::key_out(&mut p, s.color2);
                     }
                     let r = f.rect;
+                    let dirty = IRect::from_points((r.min.x, r.min.y), (r.max.x, r.max.y), 2.0).clamp_to(self.width(), self.height());
+                    if !f.undo.is_empty() && !dirty.is_empty() {
+                        let before = pixels::copy_rect(&self.image, dirty);
+                        f.redo.clear();
+                        f.tex_dirty = true;
+                        self.push_step(Step::FloatCommit {
+                            state: self.state,
+                            layer: self.active,
+                            rect: dirty,
+                            pix: before,
+                            float: Box::new(f),
+                        });
+                    }
                     pixels::draw_scaled(&mut self.image, &p, r.min.x, r.min.y, r.width(), r.height());
-                    self.refresh(IRect::from_points((r.min.x, r.min.y), (r.max.x, r.max.y), 2.0));
+                    if !dirty.is_empty() {
+                        self.refresh(dirty);
+                    }
                 }
             }
         }
@@ -1237,10 +1310,10 @@ impl Document {
         if let Some(fl) = self.floating() {
             let already_cleared = fl.origin_cleared;
             self.lift(s);
-            let fl = self.floating_mut().unwrap();
             if already_cleared {
-                fl.push_undo();
+                self.push_float_undo();
             }
+            let fl = self.floating_mut().unwrap();
             let np = f(&fl.sized());
             let c = fl.rect.center();
             fl.rect = Rect::from_center_size(c, vec2(np.width() as f32, np.height() as f32));
@@ -1264,10 +1337,10 @@ impl Document {
         if let Some(fl) = self.floating() {
             let already_cleared = fl.origin_cleared;
             self.lift(s);
-            let fl = self.floating_mut().unwrap();
             if already_cleared {
-                fl.push_undo();
+                self.push_float_undo();
             }
+            let fl = self.floating_mut().unwrap();
             fl.pix = fl.sized();
             f(&mut fl.pix);
             fl.changed = true;
@@ -1796,6 +1869,47 @@ mod tests {
         // Undo twice removes the rotation and then the paste itself.
         d.undo(&s);
         d.undo(&s);
+        assert!(d.floating().is_none());
+        assert_eq!(px(&d, 4, 4), Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn committed_float_undoes_back_to_floating_then_steps_through_edits() {
+        let s = Settings::default();
+        let mut d = Document::new(40, 40);
+        // 1. Paste at left (2, 2)
+        d.paste(&s, new_pixmap(10, 4, Color32::RED), pos2(2.0, 2.0));
+        // 2. Move to middle (15, 15)
+        d.push_float_undo();
+        d.floating_mut().unwrap().rect = Rect::from_min_size(pos2(15.0, 15.0), vec2(10.0, 4.0));
+        // 3. Rotate CW (becomes 4x10)
+        d.transform(&s, pixels::rotate_cw);
+        // 4. Commit to canvas
+        d.commit_overlay(&s);
+        assert!(d.floating().is_none());
+        assert_eq!(px(&d, 19, 17), Color32::RED);
+
+        // 1st Ctrl+Z: lifts back into floating (rotated, at middle)
+        d.undo(&s);
+        assert!(d.floating().is_some());
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (4, 10));
+        assert_eq!(px(&d, 19, 17), Color32::TRANSPARENT);
+
+        // Redo right away re-commits to canvas
+        d.redo(&s);
+        assert!(d.floating().is_none());
+        assert_eq!(px(&d, 19, 17), Color32::RED);
+
+        // Undo back to floating, then undo rotate, then undo move, then undo paste
+        d.undo(&s); // back to floating (rotated, middle)
+        d.undo(&s); // unrotated, middle (15, 15)
+        assert_eq!(d.floating().unwrap().rect.min, pos2(15.0, 15.0));
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (10, 4));
+
+        d.undo(&s); // back to initial paste position (2, 2)
+        assert_eq!(d.floating().unwrap().rect.min, pos2(2.0, 2.0));
+
+        d.undo(&s); // removes pasted image completely
         assert!(d.floating().is_none());
         assert_eq!(px(&d, 4, 4), Color32::TRANSPARENT);
     }

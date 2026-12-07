@@ -733,8 +733,8 @@ impl PaintApp {
                         self.doc.stamp_float(&s, false);
                     } else if !pushed {
                         let already_cleared = self.doc.floating().is_some_and(|f| f.origin_cleared);
-                        if already_cleared && let Some(f) = self.doc.floating_mut() {
-                            f.push_undo();
+                        if already_cleared {
+                            self.doc.push_float_undo();
                         }
                         if let Some(Drag::Box { pushed, .. }) = &mut self.drag {
                             *pushed = true;
@@ -782,10 +782,10 @@ impl PaintApp {
                     && let Some(base) = &self.rotate_base
                 {
                     let rotated = pixels::rotate_any(base, a);
+                    if !pushed {
+                        self.doc.push_float_undo();
+                    }
                     if let Some(f) = self.doc.floating_mut() {
-                        if !pushed {
-                            f.push_undo();
-                        }
                         let size = vec2(rotated.width() as f32, rotated.height() as f32);
                         f.rect = Rect::from_min_size((center - size / 2.0).round(), size);
                         f.pix = rotated;

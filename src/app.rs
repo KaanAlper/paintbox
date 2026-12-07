@@ -1089,10 +1089,10 @@ impl PaintApp {
                     if let Some(fl) = self.doc.floating() {
                         let already_cleared = fl.origin_cleared;
                         self.doc.lift(&self.s);
+                        if already_cleared {
+                            self.doc.push_float_undo();
+                        }
                         if let Some(f) = self.doc.floating_mut() {
-                            if already_cleared {
-                                f.push_undo();
-                            }
                             f.rect = f.rect.translate(d);
                             f.changed = true;
                         }
