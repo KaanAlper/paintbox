@@ -78,6 +78,13 @@ impl Settings {
     }
 }
 
+#[derive(Clone)]
+pub struct FloatState {
+    pub pix: Pixmap,
+    pub rect: Rect,
+    pub outline: Option<Vec<Pos2>>,
+}
+
 pub struct Floating {
     pub pix: Pixmap,
     /// Current placement in image coordinates.
@@ -89,6 +96,9 @@ pub struct Floating {
     pub tex_dirty: bool,
     /// Free-form outline in normalized (0..1) coordinates of `rect`.
     pub outline: Option<Vec<Pos2>>,
+    /// Undo/redo history for edits made to this floating selection (rotate, flip, move, resize, etc.).
+    pub undo: Vec<FloatState>,
+    pub redo: Vec<FloatState>,
 }
 
 impl Floating {
@@ -96,6 +106,34 @@ impl Floating {
     pub fn sized(&self) -> Pixmap {
         let (w, h) = (self.rect.width().round().max(1.0) as u32, self.rect.height().round().max(1.0) as u32);
         if (w, h) == (self.pix.width(), self.pix.height()) { self.pix.clone() } else { pixels::resize(&self.pix, w, h) }
+    }
+
+    pub fn push_undo(&mut self) {
+        self.undo.push(FloatState { pix: self.pix.clone(), rect: self.rect, outline: self.outline.clone() });
+        if self.undo.len() > HISTORY_MAX {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo.pop() else { return false };
+        self.redo.push(FloatState { pix: self.pix.clone(), rect: self.rect, outline: self.outline.clone() });
+        self.pix = prev.pix;
+        self.rect = prev.rect;
+        self.outline = prev.outline;
+        self.tex_dirty = true;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else { return false };
+        self.undo.push(FloatState { pix: self.pix.clone(), rect: self.rect, outline: self.outline.clone() });
+        self.pix = next.pix;
+        self.rect = next.rect;
+        self.outline = next.outline;
+        self.tex_dirty = true;
+        true
     }
 }
 
@@ -495,13 +533,18 @@ impl Document {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        !self.undo.is_empty() || self.floating().is_some_and(|f| !f.undo.is_empty())
     }
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        !self.redo.is_empty() || self.floating().is_some_and(|f| !f.redo.is_empty())
     }
 
     pub fn undo(&mut self, settings: &Settings) {
+        if let Overlay::Float(f) = &mut self.overlay
+            && f.undo()
+        {
+            return;
+        }
         // Undoing while a selection is being moved reverts the move.
         self.commit_overlay(settings);
         if let Some(step) = self.undo.pop() {
@@ -511,6 +554,11 @@ impl Document {
     }
 
     pub fn redo(&mut self, settings: &Settings) {
+        if let Overlay::Float(f) = &mut self.overlay
+            && f.redo()
+        {
+            return;
+        }
         self.commit_overlay(settings);
         if let Some(step) = self.redo.pop() {
             let back = self.apply_step(step);
@@ -894,6 +942,8 @@ impl Document {
             changed: false,
             tex_dirty: true,
             outline: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
     }
 
@@ -959,6 +1009,8 @@ impl Document {
             changed: false,
             tex_dirty: true,
             outline: Some(outline),
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
     }
 
@@ -999,6 +1051,8 @@ impl Document {
             changed: false,
             tex_dirty: true,
             outline: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
     }
 
@@ -1028,6 +1082,8 @@ impl Document {
             changed: true,
             tex_dirty: true,
             outline: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
     }
 
@@ -1089,6 +1145,10 @@ impl Document {
         let r = self.floating().unwrap().rect;
         if record {
             self.begin_region_edit(self.bounds());
+            if let Some(f) = self.floating_mut() {
+                f.undo.clear();
+                f.redo.clear();
+            }
         }
         pixels::draw_scaled(&mut self.image, &p, r.min.x, r.min.y, r.width(), r.height());
         self.refresh(IRect::from_points((r.min.x, r.min.y), (r.max.x, r.max.y), 2.0));
@@ -1174,9 +1234,13 @@ impl Document {
         if matches!(self.overlay, Overlay::Shape(_) | Overlay::Text(_) | Overlay::Stroke) {
             self.commit_overlay(s);
         }
-        if self.floating().is_some() {
+        if let Some(fl) = self.floating() {
+            let already_cleared = fl.origin_cleared;
             self.lift(s);
             let fl = self.floating_mut().unwrap();
+            if already_cleared {
+                fl.push_undo();
+            }
             let np = f(&fl.sized());
             let c = fl.rect.center();
             fl.rect = Rect::from_center_size(c, vec2(np.width() as f32, np.height() as f32));
@@ -1197,9 +1261,13 @@ impl Document {
         if matches!(self.overlay, Overlay::Shape(_) | Overlay::Text(_) | Overlay::Stroke) {
             self.commit_overlay(s);
         }
-        if self.floating().is_some() {
+        if let Some(fl) = self.floating() {
+            let already_cleared = fl.origin_cleared;
             self.lift(s);
             let fl = self.floating_mut().unwrap();
+            if already_cleared {
+                fl.push_undo();
+            }
             fl.pix = fl.sized();
             f(&mut fl.pix);
             fl.changed = true;
@@ -1706,5 +1774,29 @@ mod tests {
             assert!((c.g() as i32 - 200).abs() < 12, "{ext}: {c:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paste_then_rotate_undoes_rotate_first() {
+        let s = Settings::default();
+        let mut d = Document::new(20, 20);
+        d.paste(&s, new_pixmap(10, 4, Color32::RED), pos2(2.0, 2.0));
+        d.transform(&s, pixels::rotate_cw);
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (4, 10));
+
+        // First undo reverts the rotation, keeping the pasted image.
+        d.undo(&s);
+        assert!(d.floating().is_some(), "pasted image stays after undoing rotate");
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (10, 4));
+
+        // Redo re-applies the rotation.
+        d.redo(&s);
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (4, 10));
+
+        // Undo twice removes the rotation and then the paste itself.
+        d.undo(&s);
+        d.undo(&s);
+        assert!(d.floating().is_none());
+        assert_eq!(px(&d, 4, 4), Color32::TRANSPARENT);
     }
 }
